@@ -53,9 +53,8 @@ CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "")
 GRAPH_VERSION = (os.getenv("GRAPH_API_VERSION", "v22.0") or "v22.0").strip().lower()
 if not GRAPH_VERSION.startswith("v"): GRAPH_VERSION = "v" + GRAPH_VERSION
 GROQ_URL = "https://api.groq.com/openai/v1"
-GROQ_TEXT_MODELS = [os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"), "llama-3.1-8b-instant"]
-GROQ_VISION_MODELS = [os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
-                      "meta-llama/llama-4-maverick-17b-128e-instruct"]
+GROQ_TEXT_MODELS = [os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"), "openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
+GROQ_VISION_MODELS = [os.getenv("GROQ_VISION_MODEL", "openai/gpt-oss-120b"), "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
 GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 DEFAULT_LANG = os.getenv("DEFAULT_LANG", "ta")
 LOCAL_TZ = os.getenv("LOCAL_TZ", "Asia/Kolkata")
