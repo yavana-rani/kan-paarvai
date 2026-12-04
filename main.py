@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import contextvars
 import html as htmllib
 from html.parser import HTMLParser
 from collections import OrderedDict
@@ -40,6 +41,11 @@ except ImportError:
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID", "")
+# Two (or more) WhatsApp numbers. Either set WHATSAPP_ACCOUNTS as JSON, e.g.
+#   [{"phone_number_id":"111","token":"EAAG...","label":"Number A"},
+#    {"phone_number_id":"222","token":"EAAG...","label":"Number B"}]
+# ("token" is optional when both numbers share the same WHATSAPP_TOKEN),
+# or set the old single PHONE_NUMBER_ID / WHATSAPP_TOKEN as before.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 META_APP_SECRET = os.getenv("META_APP_SECRET", "")
 BUSINESS_NAME = os.getenv("BUSINESS_NAME", "Kan Paarvai AI")
@@ -71,6 +77,24 @@ log = logging.getLogger("kan-paarvai")
 app = FastAPI(title="Kan Paarvai AI")
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 GRAPH = f"https://graph.facebook.com/{GRAPH_VERSION}"
+
+def _load_accounts():
+    accounts = {}
+    try: raw = json.loads(os.getenv("WHATSAPP_ACCOUNTS", "") or "[]")
+    except ValueError:
+        log.error("WHATSAPP_ACCOUNTS is not valid JSON"); raw = []
+    for a in raw:
+        pid = str(a.get("phone_number_id", "")).strip()
+        if pid: accounts[pid] = {"phone_number_id": pid, "token": (a.get("token") or WHATSAPP_TOKEN),
+                                 "label": a.get("label") or pid}
+    if PHONE_NUMBER_ID and PHONE_NUMBER_ID not in accounts:
+        accounts[PHONE_NUMBER_ID] = {"phone_number_id": PHONE_NUMBER_ID, "token": WHATSAPP_TOKEN, "label": "default"}
+    return accounts
+
+ACCOUNTS = _load_accounts()    # phone_number_id -> {phone_number_id, token, label}
+_DEFAULT_ACCOUNT = next(iter(ACCOUNTS.values()), {"phone_number_id": PHONE_NUMBER_ID, "token": WHATSAPP_TOKEN, "label": "default"})
+# The account (WhatsApp number) that the message being handled arrived on. Each background task has its own value.
+CURRENT_ACCOUNT = contextvars.ContextVar("current_account", default=_DEFAULT_ACCOUNT)
 
 STYLE_RULES = "Keep answers short, simple and clear. Write math formulas as plain text, e.g. πr^2, a^2 + b^2 = c^2, x × y, a ÷ b; do not use * or markdown. Always write every formula completely, with both sides of '=', one formula per line; never drop the left side."
 TAMIL_HINT = (" If you write Tamil, use correct standard spelling and proper school maths terms "
@@ -418,10 +442,10 @@ def ask_with_lang(contents, system):
 
 
 # ---------- WHATSAPP API ----------
-def auth_headers(): return {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+def auth_headers(): return {"Authorization": f"Bearer {CURRENT_ACCOUNT.get()['token']}"}
 
 def graph_post(endpoint, payload):
-    r = requests.post(f"{GRAPH}/{PHONE_NUMBER_ID}/{endpoint}", headers={**auth_headers(),"Content-Type":"application/json"}, json=payload, timeout=40)
+    r = requests.post(f"{GRAPH}/{CURRENT_ACCOUNT.get()['phone_number_id']}/{endpoint}", headers={**auth_headers(),"Content-Type":"application/json"}, json=payload, timeout=40)
     if not r.ok:
         log.error(f"Graph error {r.status_code}: {r.text}")
         raise meta_error(r)
@@ -439,7 +463,7 @@ def safe_send_text(to, text):
 
 def upload_media(path, mime):
     with open(path, "rb") as f:
-        r = requests.post(f"{GRAPH}/{PHONE_NUMBER_ID}/media", headers=auth_headers(),
+        r = requests.post(f"{GRAPH}/{CURRENT_ACCOUNT.get()['phone_number_id']}/media", headers=auth_headers(),
                           data={"messaging_product":"whatsapp","type":mime},
                           files={"file":(os.path.basename(path), f, mime)}, timeout=90)
     if not r.ok:
@@ -1383,6 +1407,14 @@ def terms_html():
 
 
 # ---------- WEBHOOK ----------
+def process_message_for(account, sender, message, message_id):
+    """Run the normal handler with replies sent from the number the user wrote to."""
+    token = CURRENT_ACCOUNT.set(account)
+    try:
+        process_message(sender, message, message_id)
+    finally:
+        CURRENT_ACCOUNT.reset(token)
+
 def valid_signature(raw, header):
     if not META_APP_SECRET: return True
     expected = "sha256=" + hmac.new(META_APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
@@ -1418,8 +1450,13 @@ async def receive(request: Request, background: BackgroundTasks):
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
+            pid = str((value.get("metadata") or {}).get("phone_number_id", ""))
+            account = ACCOUNTS.get(pid)
+            if not account:
+                log.warning(f"Message for unknown phone_number_id={pid!r}; add it to WHATSAPP_ACCOUNTS")
+                continue
             for msg in value.get("messages", []) or []:
-                background.add_task(process_message, msg.get("from"), msg, msg.get("id"))
+                background.add_task(process_message_for, account, msg.get("from"), msg, msg.get("id"))
             for st in value.get("statuses", []) or []:
                 log.info(f"STATUS {st.get('status')} to {st.get('recipient_id')} errors={st.get('errors')}")
     return PlainTextResponse("ok")
