@@ -2,6 +2,7 @@ import os
 import re
 import json
 import hmac
+import base64
 import hashlib
 import logging
 import tempfile
@@ -28,8 +29,7 @@ from fastapi import FastAPI, Request, BackgroundTasks
 from fastapi.responses import PlainTextResponse, HTMLResponse
 from gtts import gTTS
 from gtts.lang import tts_langs
-from google import genai
-from google.genai import types
+from google.genai import types   # only used to carry image/audio bytes; the AI itself is Groq
 from docx import Document
 
 try:
@@ -46,14 +46,17 @@ PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID", "")
 #    {"phone_number_id":"222","token":"EAAG...","label":"Number B"}]
 # ("token" is optional when both numbers share the same WHATSAPP_TOKEN),
 # or set the old single PHONE_NUMBER_ID / WHATSAPP_TOKEN as before.
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 META_APP_SECRET = os.getenv("META_APP_SECRET", "")
 BUSINESS_NAME = os.getenv("BUSINESS_NAME", "Kan Paarvai AI")
 CONTACT_EMAIL = os.getenv("CONTACT_EMAIL", "")
 GRAPH_VERSION = (os.getenv("GRAPH_API_VERSION", "v22.0") or "v22.0").strip().lower()
 if not GRAPH_VERSION.startswith("v"): GRAPH_VERSION = "v" + GRAPH_VERSION
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-FALLBACK_MODELS = [m.strip() for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash-lite,gemini-2.0-flash").split(",") if m.strip()]
+GROQ_URL = "https://api.groq.com/openai/v1"
+GROQ_TEXT_MODELS = [os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"), "llama-3.1-8b-instant"]
+GROQ_VISION_MODELS = [os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
+                      "meta-llama/llama-4-maverick-17b-128e-instruct"]
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 DEFAULT_LANG = os.getenv("DEFAULT_LANG", "ta")
 LOCAL_TZ = os.getenv("LOCAL_TZ", "Asia/Kolkata")
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
@@ -75,7 +78,6 @@ Path(FONT_DIR).mkdir(parents=True, exist_ok=True)
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("kan-paarvai")
 app = FastAPI(title="Kan Paarvai AI")
-client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 GRAPH = f"https://graph.facebook.com/{GRAPH_VERSION}"
 
 def _load_accounts():
@@ -404,21 +406,55 @@ def delete_user_data(wa_id):
 init_db()
 
 
-# ---------- GEMINI ----------
+# ---------- AI (GROQ) ----------
+# The function keeps its old name (ask_gemini) so the rest of the code works unchanged.
+def _groq_headers():
+    return {"Authorization": f"Bearer {GROQ_API_KEY}"}
+
+def _transcribe(data, mime):
+    """Voice note -> text with Whisper."""
+    ext = "mp3" if "mpeg" in (mime or "") else "m4a" if ("mp4" in (mime or "") or "m4a" in (mime or "")) else "ogg"
+    r = requests.post(f"{GROQ_URL}/audio/transcriptions", headers=_groq_headers(),
+                      data={"model": GROQ_STT_MODEL},
+                      files={"file": (f"audio.{ext}", data, mime or "audio/ogg")}, timeout=90)
+    r.raise_for_status()
+    return (r.json().get("text") or "").strip()
+
+def _to_messages(contents, system):
+    """Turn text / image / audio parts into a Groq (OpenAI style) message list."""
+    if isinstance(contents, str): contents = [contents]
+    parts, has_image = [], False
+    for c in contents:
+        if isinstance(c, str):
+            parts.append({"type": "text", "text": c}); continue
+        blob = c.inline_data
+        mime = (blob.mime_type or "")
+        if mime.startswith("image/"):
+            b64 = base64.b64encode(blob.data).decode()
+            parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+            has_image = True
+        elif mime.startswith("audio/"):
+            parts.append({"type": "text", "text": "The user's audio message says: " + _transcribe(blob.data, mime)})
+    if not has_image:   # plain text request: send as one string
+        parts = "\n\n".join(p["text"] for p in parts)
+    return [{"role": "system", "content": system}, {"role": "user", "content": parts}], has_image
+
 def ask_gemini(contents, system=SYSTEM_PROMPT, clean=True, json_mode=False):
-    if not client: raise RuntimeError("GEMINI_API_KEY not set")
-    unique = []
-    for m in [GEMINI_MODEL, *FALLBACK_MODELS]:
-        if m and m not in unique: unique.append(m)
+    """Same name as before; now uses Groq (text, vision and Whisper voice)."""
+    if not GROQ_API_KEY: raise RuntimeError("GROQ_API_KEY not set")
+    messages, has_image = _to_messages(contents, system)
     last_err = None
-    for model_name in unique:
-        try:
-            cfg = dict(system_instruction=system, temperature=0.2, max_output_tokens=4096)
-            if json_mode: cfg["response_mime_type"] = "application/json"
-            resp = client.models.generate_content(model=model_name, contents=contents, config=types.GenerateContentConfig(**cfg))
-            text = getattr(resp,"text",None)
-            if text: return clean_text(text) if clean else text
-        except Exception as e: last_err=e; log.warning(f"{model_name} failed: {e}")
+    for model in (GROQ_VISION_MODELS if has_image else GROQ_TEXT_MODELS):
+        for use_json in ([True, False] if json_mode else [False]):
+            try:
+                body = {"model": model, "messages": messages, "temperature": 0.2, "max_tokens": 4096}
+                if use_json: body["response_format"] = {"type": "json_object"}
+                r = requests.post(f"{GROQ_URL}/chat/completions", headers=_groq_headers(), json=body, timeout=90)
+                if not r.ok: raise RuntimeError(f"{r.status_code} {r.text[:300]}")
+                text = r.json()["choices"][0]["message"]["content"]
+                if text: return clean_text(text) if clean else text
+            except Exception as e:
+                last_err = e; log.warning(f"{model} failed: {e}")
     raise RuntimeError(f"All models failed: {last_err}")
 
 def parse_json(raw):
@@ -1268,7 +1304,7 @@ def process_message(sender, message, message_id):
 
 
 # ---------- PRIVACY POLICY (served at /privacy) ----------
-PRIVACY_UPDATED = "November 13, 2026"
+PRIVACY_UPDATED = "December 4, 2026"
 _PRIVACY_TEMPLATE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1309,8 +1345,8 @@ p,li{font-size:1rem}.muted{color:var(--muted);font-size:.9rem}
 <p>To give you a reply, your message content is sent to these providers, who handle it under their own terms and privacy policies:</p>
 <ul>
 <li><b>Meta / WhatsApp</b>: delivers messages and media between you and us.</li>
-<li><b>Google Gemini</b>: reads your text, voice, images and file contents and writes the reply.</li>
-<li><b>Google text-to-speech</b>: turns the reply text into the voice message.</li>
+<li><b>Groq</b>: reads your text, voice, images and file contents and writes the reply.</li>
+<li><b>Text-to-speech services (Microsoft Edge neural voices and Google text-to-speech)</b>: turn the reply text into the voice message.</li>
 <li><b>Pollinations (image generation)</b>: receives only the description of the image you asked for.</li>
 <li><b>Our hosting provider (Render)</b>: runs the service and may keep technical logs.</li>
 </ul>
@@ -1431,6 +1467,7 @@ def privacy(): return HTMLResponse(privacy_html())
 @app.get("/terms")
 @app.get("/terms-of-service")
 def terms(): return HTMLResponse(terms_html())
+
 @app.get("/webhook")
 def verify(request: Request):
     q = request.query_params
