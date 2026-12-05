@@ -59,6 +59,8 @@ GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 DEFAULT_LANG = os.getenv("DEFAULT_LANG", "ta")
 LOCAL_TZ = os.getenv("LOCAL_TZ", "Asia/Kolkata")
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
+MAX_CRISP_SENTENCES = 7
+MAX_CRISP_CHARS = 900
 MAX_PDF_IMAGE_PAGES = 5
 MAX_PDF_TEXT_CHARS = 40000   # longer texts keep their START and END (see fit_text)
 MAX_VOICE_CHARS = 1200
@@ -121,16 +123,13 @@ Rules:
 """ + STYLE_RULES + "\n\nUser message:\n"
 
 CRISP_RULES = (
-    ' "reply" is a CRISP summary for a listener with low vision: at most 5 short sentences. '
-    "Sentence 1 says what this is (type of picture or document) in one short sentence. "
-    "The next 2-4 sentences give the most important points, most important first. "
-    "NEVER leave out a critical detail if it is present: amounts, dates, deadlines, times, names, phone numbers, "
-    "addresses, warnings, medicine names and doses, and what the person must do. "
-    '"more" holds every other useful detail (up to 10 short sentences) so that nothing is lost. '
-    "Plain words only; no markdown, bullets or symbols. If something is unreadable or unclear, say so honestly instead of guessing. "
-    'If the text contains "[... middle of the document omitted ...]", or only sample pages are given, say so in one short sentence.'
+    ' "reply" MUST contain the most important facts first: WHO, WHAT, book/file name, and ALL text written on the image. '
+    'Never leave reply without names and titles. '
+    '"more" MUST contain only the remaining IMPORTANT facts - full text on image, names, dates, amounts. '
+    '"more" must NEVER be only background trivia like carpet, pen stand, wire, wall colour. '
+    'Background details go LAST in "more", only if space is left. '
+    'If "reply" already has all facts, "more" can be empty. '
 )
-
 MEDIA_PROMPT = ('Reply with ONLY one JSON object: {"language": "", "reply": "", "more": ""} '
                 "Answer in caption language, otherwise '" + DEFAULT_LANG + "'." + CRISP_RULES + " "
                 + STYLE_RULES + LANG_HINT + TAMIL_HINT + " ")
