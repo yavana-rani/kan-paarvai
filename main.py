@@ -258,7 +258,12 @@ def is_latin_text(text): return not any(c.isalpha() and _script_of(c) not in (No
 RTL_LANGS = {"ar","fa","ur","he","iw"}
 def base_lang(code): return (code or "").strip().lower().replace("_","-").split("-")[0]
 
-
+def fix_tamil_ocr(text):
+    # Thappa padicha word -> Correct word
+    for wrong, right in TAMIL_OCR_FIX.items():
+        if wrong in text:
+            text = text.replace(wrong, right)
+    return text
 # ---------- TAMIL MATHS SPELLING ----------
 TAMIL_RANGE = "\u0B80-\u0BFF"
 TAMIL_FIXES = [  # (wrong, right) - add more here whenever you spot a repeated mistake
